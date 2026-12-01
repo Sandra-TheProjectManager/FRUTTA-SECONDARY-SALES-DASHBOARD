@@ -1078,6 +1078,10 @@ document.getElementById('date-lbl').textContent =
    Regional short codes: NOR*, LAG*, EST*, WST*
    Full login IDs in Atte sheets: NORSR*, LAGSR*, ESTSR*, WSTSR*, SSTSR*, KASR*
    ═══════════════════════════════════════════════════════════════ */
+/* Price-aware revenue target helpers. A rep with targetRev (set from the workbook's "Pricing" sheet)
+   uses it; otherwise (older months / no Pricing sheet) cases x blended price, exactly as before. */
+function repTgtRev(r, T){ if(!r) return 0; if(r.targetRev>0) return r.targetRev; return (r.targetCases>0 && T && T.blendedPrice) ? r.targetCases*T.blendedPrice : 0; }
+function sumTgtRev(list, T){ return Math.round((list||[]).reduce(function(s,r){return s+repTgtRev(r,T);},0)); }
 function rgnFromCode(val) {
   if (!val) return null;
   const v = String(val).toUpperCase().trim();
@@ -2687,13 +2691,85 @@ function parseWB(wb){
   }
   console.log('[Frutta targets] Blended price: ₦'+Math.round(blendedPrice)+'/case | totalTargetCases:', Object.values(regTargets).reduce(function(s,v){return s+v;},0));
 
+  /* ── PRICING SHEET (optional, Dec 2026+) ─────────────────────────────
+     Sheet named "Pricing" holds (1) a Price List (Product | Price per case)
+     and (2) a Target Breakdown by Role (Role | Total Target | one column per product, in cases).
+     Role price = sum(cases x price) / sum(cases). Each rep's revenue target = their case target x
+     their role's price (KA region reps = KA, codes ending SP = SP, VR/VSR = VSR, SR = SR).
+     No Pricing sheet (older months) = nothing changes: blended price from sales, as before. */
+  let _pricedRegRev = null, _rolePrice = null;
+  const _pSheet = wb.SheetNames.find(function(n){return _normS(n)==='pricing';});
+  if(_pSheet){
+    try{
+      const prow = XLSX.utils.sheet_to_json(wb.Sheets[_pSheet],{header:1,defval:null});
+      const priceOf = {};
+      for(let i=0;i<prow.length;i++){
+        const r = prow[i]||[];
+        const pc = r.findIndex(function(v){return _normS(v)==='product';});
+        if(pc>=0 && /price/.test(_normS(r[pc+1]))){
+          for(let k=i+1;k<prow.length;k++){
+            const rr = prow[k]||[];
+            const nm = rr[pc], pv = _num(rr[pc+1]);
+            if(!nm || isNaN(pv) || pv<=0) break;
+            priceOf[_normS(nm)] = pv;
+          }
+          break;
+        }
+      }
+      const rolePrice = {};
+      for(let i=0;i<prow.length;i++){
+        const r = prow[i]||[];
+        const rc = r.findIndex(function(v){return _normS(v)==='role';});
+        if(rc>=0 && r.some(function(v){return _normS(v)==='totaltarget';})){
+          const cols = [];
+          r.forEach(function(v,ci){ if(priceOf[_normS(v)]!=null) cols.push({ci:ci, price:priceOf[_normS(v)]}); });
+          for(let k=i+1;k<prow.length;k++){
+            const rr = prow[k]||[];
+            const role = rr[rc]==null ? '' : String(rr[rc]).trim().toUpperCase();
+            if(!role || !/^[A-Z]{2,4}$/.test(role)) break;
+            let c=0, v=0;
+            cols.forEach(function(col){ const q=_num(rr[col.ci]); if(!isNaN(q)&&q>0){ c+=q; v+=q*col.price; } });
+            if(c>0) rolePrice[role] = v/c;
+          }
+          break;
+        }
+      }
+      if(Object.keys(rolePrice).length){
+        _rolePrice = rolePrice;
+        const _roleOf = function(rep){
+          if(rep.region==='Key Acct') return 'KA';
+          const pre = String(rep.code||'').toUpperCase().replace(/\d+$/,'');
+          if(/SP$/.test(pre)) return 'SP';
+          if(/VS?R$/.test(pre)) return 'VSR';
+          if(/SR$/.test(pre)) return 'SR';
+          return null;
+        };
+        const byRegion = {}; let unpriced = 0;
+        Object.values(reps).forEach(function(rep){
+          if(!(rep.targetCases>0)) return;
+          const role = _roleOf(rep);
+          let price = role && rolePrice[role];
+          if(!price){ price = blendedPrice; unpriced++; }
+          rep.targetRev = Math.round(rep.targetCases * price);
+          byRegion[rep.region] = (byRegion[rep.region]||0) + rep.targetRev;
+        });
+        _pricedRegRev = byRegion;
+        console.log('[Frutta pricing] Role prices (₦/case):', rolePrice, '| reps priced with fallback (role not found):', unpriced, '| region rev targets:', byRegion);
+      } else {
+        console.warn('[Frutta pricing] "'+_pSheet+'" sheet found but no Price List / Role table could be read — using blended price.');
+      }
+    }catch(e){ console.warn('[Frutta pricing] Could not read Pricing sheet — using blended price.', e); }
+  }
+
   // Convert region case targets to revenue targets
   const regRevTargets = {};
   for(const [region, cases] of Object.entries(regTargets)){
-    regRevTargets[region] = Math.round(cases * blendedPrice);
+    regRevTargets[region] = (_pricedRegRev && _pricedRegRev[region]!=null) ? _pricedRegRev[region] : Math.round(cases * blendedPrice);
   }
   const totalTargetCases = Object.values(regTargets).reduce(function(s,v){return s+v;},0);
-  const totalTargetRev   = Math.round(totalTargetCases * blendedPrice);
+  const totalTargetRev   = _pricedRegRev ? Object.values(regRevTargets).reduce(function(s,v){return s+v;},0) : Math.round(totalTargetCases * blendedPrice);
+  // With a Pricing sheet, "price per case" for needed/day = the target-weighted average price
+  if(_pricedRegRev && totalTargetCases>0) blendedPrice = totalTargetRev/totalTargetCases;
 
 
   /* ═══════════════════════════════════════════════════════════════
@@ -3007,7 +3083,7 @@ function parseWB(wb){
 
     return {overall:{revenue:tv,cases:tc,att:ta,met:tm,sold:ts}, newCust,
     regions:reg, reps, daily, dailyAll, dbMap,
-    targets:{repTargets, regTargets, regRevTargets, totalTargetCases, totalTargetRev, blendedPrice},
+    targets:{repTargets, regTargets, regRevTargets, totalTargetCases, totalTargetRev, blendedPrice, rolePrice:_rolePrice},
     intel:{brands, channels, skus, chanByRgn, brandByRgn, brandCasesByRgn, workDaysInMonth, workDaysGone, workDaysLeft, daysInMonth, dominantYM},
     stockData, stockSoldIdx, stockSoldByDb, STOCK_SKUS, loginToName, codeToLogin, loginToCode, checkedInASM, northManual};
 }
@@ -3124,7 +3200,7 @@ function fOverall(){
                                : repsForWork.reduce(function(s,r){return s+(r.soldCount||0);},0);
   // Target = sum of this ASM's non-vacant reps' individual targets × blended price
   const asmTargetCases = allRepsInASM.reduce(function(s,r){return s+(r.targetCases||0);},0);
-  const asmTargetRev   = T.blendedPrice ? Math.round(asmTargetCases * T.blendedPrice) : 0;
+  const asmTargetRev   = sumTgtRev(allRepsInASM, T);
   return{
     revenue:     repsForWork.reduce(function(s,r){return s+r.revenue;},0),
     cases:       repsForWork.reduce(function(s,r){return s+r.cases;},0),
@@ -3135,7 +3211,7 @@ function fOverall(){
     revenueAll:     repsAllForWork.reduce(function(s,r){return s+r.revenue;},0),
     casesAll:       repsAllForWork.reduce(function(s,r){return s+r.cases;},0),
     targetCasesAll: allRepsInASMAll.reduce(function(s,r){return s+(r.targetCases||0);},0),
-    targetRevAll:   T.blendedPrice ? Math.round(allRepsInASMAll.reduce(function(s,r){return s+(r.targetCases||0);},0) * T.blendedPrice) : 0,
+    targetRevAll:   sumTgtRev(allRepsInASMAll, T),
   };
 }
 function asmBadge(el){
@@ -3569,7 +3645,7 @@ function renderOV(){try{
   const rgnDataArr = regionsToShow.map(function(r){
     const rd  = fRegion(r);
     const rgt = activeASM
-      ? Math.round(Object.values(D.reps).filter(function(rep){return !rep.isManager && !rep.isVacant && rep.asm===activeASM && rep.region===r;}).reduce(function(s,rep){return s+(rep.targetCases||0);},0) * (T.blendedPrice||0))
+      ? sumTgtRev(Object.values(D.reps).filter(function(rep){return !rep.isManager && !rep.isVacant && rep.asm===activeASM && rep.region===r;}), T)
       : (T.regRevTargets && T.regRevTargets[r]) || 0;
     const rct = activeASM
       ? Object.values(D.reps).filter(function(rep){return !rep.isManager && !rep.isVacant && rep.asm===activeASM && rep.region===r;}).reduce(function(s,rep){return s+(rep.targetCases||0);},0)
@@ -3962,7 +4038,7 @@ function renderGMD(){try{
 
     // 1. PACE vs target (pace-adjusted: expected = fullTarget * daysGone/daysInMonth)
     const regTgtCases = T.regTargets && T.regTargets[r] ? T.regTargets[r] : 0;
-    const regTgtRev   = regTgtCases * (T.blendedPrice||0);
+    const regTgtRev   = (T.regRevTargets && T.regRevTargets[r]) || regTgtCases * (T.blendedPrice||0);
     const paceExpected = wDaysInMonth>0 ? regTgtRev * (wDaysElapsed/wDaysInMonth) : 0;
     const pacePct = paceExpected>0 ? rd.revenue/paceExpected*100 : null;
     const paceScore = pacePct===null?'amb':pacePct>=90?'grn':pacePct>=65?'amb':'red';
@@ -4568,7 +4644,7 @@ function renderRgn(regName){
   let tblRows = '';
   const T = D.targets || {};
   const rgt = activeASM
-    ? Math.round(Object.values(D.reps).filter(function(rep){return !rep.isManager && !rep.isVacant && rep.asm===activeASM && rep.region===regName;}).reduce(function(s,rep){return s+(rep.targetCases||0);},0) * (T.blendedPrice||0))
+    ? sumTgtRev(Object.values(D.reps).filter(function(rep){return !rep.isManager && !rep.isVacant && rep.asm===activeASM && rep.region===regName;}), T)
     : (T.regRevTargets && T.regRevTargets[regName]) || 0;
   const rct = activeASM
     ? Object.values(D.reps).filter(function(rep){return !rep.isManager && !rep.isVacant && rep.asm===activeASM && rep.region===regName;}).reduce(function(s,rep){return s+(rep.targetCases||0);},0)
@@ -4588,7 +4664,7 @@ function renderRgn(regName){
   };
   reps.forEach(function(r,i){
     const repTarget = r.targetCases || 0;
-    const repTargetRev = repTarget>0 && T.blendedPrice ? Math.round(repTarget * T.blendedPrice) : 0;
+    const repTargetRev = repTarget>0 ? Math.round(repTgtRev(r, T)) : 0;
     const repPct = repTargetRev>0 ? Math.min(r.revenue/repTargetRev*100,999) : null;
     const repPctC = repPct===null?'var(--dim)':repPct>=100?'var(--grn)':repPct>=75?'var(--amb)':'var(--red)';
     const isZeroAtt = r.revenue === 0 && r.att;
@@ -4612,7 +4688,7 @@ function renderRgn(regName){
       +(function(){
           if(!(repTarget>0)) return '<td style="color:var(--dim)">—</td><td style="color:var(--dim)">—</td>';
           const need=Math.max(repTarget-(r.cases||0),0)/_dnDiv, cur=(r.cases||0)/_dnDg;
-          return _dnCell(need,cur,fn(Math.ceil(need))+' cs') + _dnCell(need,cur,fm(Math.round(need*_dnPrice)));
+          return _dnCell(need,cur,fn(Math.ceil(need))+' cs') + _dnCell(need,cur,fm(Math.round(need*(repTargetRev>0&&repTarget>0?repTargetRev/repTarget:_dnPrice))));
         })()
       +'<td style="color:var(--pur);font-family:var(--fn);font-weight:700">'+(r.soldCount>0?(r.cases/r.soldCount).toFixed(1):'-')+' cs</td>'
       +'<td style="color:var(--blu);font-weight:800">'+fn(r.outletCount)+'</td>'
@@ -4665,8 +4741,8 @@ function renderRgn(regName){
         const nReps = reps.filter(function(x){return (x.targetCases||0)>0;}).length||1;
         return '<div class="kc"><div class="kc-lbl">Cases Needed / Day</div><div class="kc-val" style="color:'+c+'">'+(left<=0?'✓ Hit':fn(Math.ceil(need)))+'</div>'
           +'<div class="kc-sub">'+fn(Math.ceil(need/nReps))+' per rep · now '+fn(Math.round(cur))+'/day · '+_dnDl+' days left</div></div>'
-          +'<div class="kc"><div class="kc-lbl">Revenue Needed / Day</div><div class="kc-val" style="color:'+c+'">'+(left<=0?'✓ Hit':fm(Math.round(need*_dnPrice)))+'</div>'
-          +'<div class="kc-sub">'+fm(Math.round(left*_dnPrice))+' left to sell</div></div>';
+          +'<div class="kc"><div class="kc-lbl">Revenue Needed / Day</div><div class="kc-val" style="color:'+c+'">'+(left<=0?'✓ Hit':fm(Math.round(need*(rct>0&&rgt>0?rgt/rct:_dnPrice))))+'</div>'
+          +'<div class="kc-sub">'+fm(Math.round(left*(rct>0&&rgt>0?rgt/rct:_dnPrice)))+' left to sell</div></div>';
       })()
     +'<div class="kc a"><div class="kc-lbl">Active Reps</div><div class="kc-val c-a">'+rd.attCount+'<span style="font-size:14px;color:var(--dim)"> checked in</span></div><div class="kc-sub">Incl. zero-revenue</div></div>'
     +'<div class="kc"><div class="kc-lbl">Productive Reps</div><div class="kc-val c-g">'+reps.filter(function(r){return r.revenue>0;}).length+'<span style="font-size:14px;color:var(--dim)"> selling</span></div><div class="kc-sub">Revenue > ₦0</div></div>'
@@ -4735,7 +4811,7 @@ function renderRgn(regName){
         const scored = Object.values(asmMap2).map(function(a){
           // Revenue
           const asmTargetCases = a.repList.reduce(function(s,r){return s+(r.targetCases||0);},0);
-          const asmTargetRev   = asmTargetCases>0 && T2.blendedPrice ? Math.round(asmTargetCases * T2.blendedPrice) : 0;
+          const asmTargetRev   = asmTargetCases>0 ? sumTgtRev(a.repList, T2) : 0;
           const revPct  = asmTargetRev>0   ? a.revenue/asmTargetRev*100   : null;
           const revPts  = revPct!==null     ? Math.min(revPct/100*25,25)  : 0;
 
@@ -4959,8 +5035,7 @@ function renderIntel(){
   const intelTargetRev = activeASM
     ? (function(){
         const asmReps = repsExN().filter(function(r){return !r.isManager && !r.isVacant && r.asm===activeASM;});
-        const cases = asmReps.reduce(function(s,r){return s+(r.targetCases||0);},0);
-        return TI.blendedPrice ? Math.round(cases * TI.blendedPrice) : 0;
+        return sumTgtRev(asmReps, TI);
       })()
     : (TI.totalTargetRev || 0);
 
@@ -5567,8 +5642,8 @@ function renderASM(){
   const selectionTargetCases = asms.reduce(function(s,a){
     return s + a.repList.reduce(function(rs,r){return rs+(r.targetCases||0);},0);
   },0);
-  const selectionTargetRev = selectionTargetCases>0 && T.blendedPrice
-    ? Math.round(selectionTargetCases * T.blendedPrice) : 0;
+  const selectionTargetRev = selectionTargetCases>0
+    ? sumTgtRev(asms.reduce(function(a,x){return a.concat(x.repList);},[]), T) : 0;
   const selectionTargetCasesTotal = selectionTargetCases;
 
   document.getElementById('asm-kpis').innerHTML=
@@ -5590,8 +5665,7 @@ function renderASM(){
     // ── Per-ASM targets: sum all reps in this ASM's repList ──
     const T2 = D.targets || {};
     const asmTargetCases = a.repList.reduce(function(s,r){return s+(r.targetCases||0);},0);
-    const asmTargetRev   = asmTargetCases>0 && T2.blendedPrice
-      ? Math.round(asmTargetCases * T2.blendedPrice) : 0;
+    const asmTargetRev   = asmTargetCases>0 ? sumTgtRev(a.repList, T2) : 0;
     const revAchPct = asmTargetRev>0 ? Math.min(a.revenue/asmTargetRev*100, 999) : null;
     const casAchPct = asmTargetCases>0 ? Math.min(a.cases/asmTargetCases*100, 999) : null;
     const achColor  = revAchPct===null?'var(--dim)':revAchPct>=100?'var(--grn)':revAchPct>=75?'var(--amb)':'var(--red)';
