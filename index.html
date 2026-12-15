@@ -678,7 +678,7 @@ tr.rank-bot td{ opacity:.65; }
       <div class="cc"><div class="cc-ttl"><span class="d">▪</span>Revenue Share by Region</div><div class="cw"><canvas id="c-ov-share"></canvas></div></div>
     </div>
     <div class="tb"><div class="tb-hd"><span style="color:var(--grn)">▪</span>Full Region Summary — Ranked by Cases Achievement</div>
-      <div style="overflow-x:auto"><table><thead><tr><th style="text-align:center">#</th><th>Region</th><th>MTD Revenue</th><th>Rev Target</th><th>Rev Ach %</th><th>Cases Ach</th><th>Cases Target</th><th>Cases Ach %</th><th>Reps</th><th>Active</th><th>Productive</th><th>New Cust.</th><th>Conv. Rate</th><th>Compliance <span id="ov-tbl-cmp-hdr" style="font-weight:400;font-size:9px;opacity:.7">/220</span></th></tr></thead>
+      <div style="overflow-x:auto"><table><thead><tr><th style="text-align:center">#</th><th>Region</th><th>MTD Revenue</th><th>Rev Target</th><th>Rev Ach %</th><th>Cases Ach</th><th>Cases Target</th><th>Cases Ach %</th><th>Reps</th><th>Active</th><th>Productive</th><th>New Cust.</th><th>Conv. Rate</th><th>Compliance <span id="ov-tbl-cmp-hdr" style="font-weight:400;font-size:9px;opacity:.7">/220</span></th><th title="Distinct SKUs per order">LPI</th></tr></thead>
       <tbody id="ov-tbl"></tbody></table></div>
     </div>
   </div>
@@ -823,7 +823,8 @@ tr.rank-bot td{ opacity:.65; }
     <div class="tb" id="intel-brandrgn-tbl" style="margin-bottom:16px"></div>
 
     <!-- BRAND x REGION TABLE (Cases) -->
-    <div class="tb" id="intel-brandrgn-cases-tbl" style="margin-bottom:26px"></div>
+    <div class="tb" id="intel-brandrgn-cases-tbl" style="margin-bottom:16px"></div>
+    <div class="tb" id="intel-nd-tbl" style="margin-bottom:26px"></div>
 
     <!-- CHANNEL MIX -->
     <div class="sec-label"><span style="color:var(--blu)">▪</span> Channel Mix</div>
@@ -903,7 +904,7 @@ tr.rank-bot td{ opacity:.65; }
           <th>#</th><th>ASM</th><th>Region</th><th>Reps</th>
           <th>Team Revenue</th><th>Rev Target</th><th>Achieved %</th><th>Cases</th><th>Cases Target</th>
           <th>Avg Rev/Rep</th>
-          <th>Customers Sold</th><th>Drop Size</th><th>Outlets Met</th><th>Visit Target</th><th>Visit%</th><th>Compliance</th><th>Conv. Rate</th><th>Rev Share</th>
+          <th>Customers Sold</th><th>Drop Size</th><th>Outlets Met</th><th>Visit Target</th><th>Visit%</th><th>Compliance</th><th>Conv. Rate</th><th>Rev Share</th><th title="Distinct SKUs per order">LPI</th>
         </tr></thead>
         <tbody id="asm-tbl-body"></tbody></table>
       </div>
@@ -2286,6 +2287,18 @@ function parseWB(wb){
         if(!skus[skuDesc]) skus[skuDesc]={brand,revenue:0,cases:0};
         skus[skuDesc].revenue+=amt; skus[skuDesc].cases+=qty;
 
+        // ── KPI accumulation: orders (one per outlet per day), lines per order, brand / SKU reach ──
+        if(amt>0 && (custCode||cust)){
+          const _kc = custCode||cust, _kr = reps[code];
+          const _ord = _kr._ord || (_kr._ord = {});
+          const _ok = date+'|'+_kc;
+          (_ord[_ok] || (_ord[_ok] = new Set())).add(skuDesc);
+          const _bc = _kr.brandCust || (_kr.brandCust = {});
+          (_bc[brand] || (_bc[brand] = new Set())).add(_kc);
+          const _sk = _kr.skuSet || (_kr.skuSet = new Set());
+          _sk.add(skuDesc);
+        }
+
         if(!chanByRgn[rgn]) chanByRgn[rgn]={};
         chanByRgn[rgn][channel] = (chanByRgn[rgn][channel]||0)+amt;
 
@@ -2526,6 +2539,13 @@ function parseWB(wb){
     // metric — coverage breadth rather than total visit events.
     rep.outletCount = rep.outlets instanceof Set ? rep.outlets.size : 0;
     rep.soldCount = rep.custsSold instanceof Set ? rep.custsSold.size : 0;
+    // KPI roll-up: orders = distinct outlet×day with a sale; lines = distinct SKUs on each order
+    if(rep._ord){
+      const _ks = Object.keys(rep._ord);
+      rep.orderCount = _ks.length;
+      rep.lineCount  = _ks.reduce(function(a,k){ return a + rep._ord[k].size; }, 0);
+      delete rep._ord;
+    } else { rep.orderCount = 0; rep.lineCount = 0; }
     // A rep cannot sell to more customers than they visited
     if(rep.outletCount < rep.soldCount) rep.outletCount = rep.soldCount;
     rep.conv = rep.outletCount>0 ? Math.min(rep.soldCount/rep.outletCount*100, 100) : 0;
@@ -2915,6 +2935,72 @@ function parseWB(wb){
     });
     console.log('[North Manual] Stock Tracker: '+northManual.stockRows.length+' North distributors loaded from week '+northManual.stockWeek);
   }
+
+  /* ── SHIPMENT SHEET → Stock Tracker ──
+     The 'Shipment' sheet (one row per customer x item, invoiced cases) is the source of truth for what was shipped
+     to distributors. It overrides the 'Week's Shipment' columns of the Opening Stock sheet:
+        Shipped = sum of Quantity per distributor per SKU (credit notes / returns are negative and net off)
+        Total stock = Previous stock + Shipped        Closing = Total stock - sold
+     Distributors not in the Opening Stock sheet (non Key-Account) are added with previous stock 0. */
+  (function(){
+    const wsShip = wb.Sheets['Shipment'] || wb.Sheets['SHIPMENT'] || wb.Sheets['shipment'];
+    if(!wsShip) return;
+    const rows = XLSX.utils.sheet_to_json(wsShip, {header:1, defval:null, raw:true});
+    if(rows.length<2) return;
+    const H = (rows[0]||[]).map(function(h){return String(h||'').trim().toLowerCase();});
+    const ix = function(names, dflt){ for(let n=0;n<names.length;n++){ const k=H.indexOf(names[n]); if(k>=0) return k; } return dflt; };
+    const cCode=ix(['customer code'],2), cName=ix(['customer name'],3), cQty=ix(['quantity'],5), cReg=ix(['region'],9), cBrand=ix(['brand'],10), cSku=ix(['sku'],14);
+    const skuOf = function(brand, sku){
+      const b=String(brand||'').toLowerCase(), k=String(sku||'').toLowerCase();
+      if(b.indexOf('maccaw')>=0) return 'Maccaw';
+      if(b.indexOf('california')>=0 || b.indexOf('cal')===0) return 'Cal';
+      if(b.indexOf('frutta')>=0){
+        if(b.indexOf('350')>=0 || k.indexOf('35')>=0) return 'PET 35 CL';
+        if(b.indexOf('500')>=0 || k.indexOf('50')>=0) return 'PET 50 CL';
+        return 'Frutta 1ltr';
+      }
+      return null;
+    };
+    const REG = {'lagos':'LAGOS','west':'WEST','south-east':'EAST','south-south':'SOUTH','key acct':'KEYACCT'};
+    const ship = {}; // code -> {name, region, skus:{sku:qty}}
+    for(let i=1;i<rows.length;i++){
+      const r=rows[i]; if(!r || !r[cCode]) continue;
+      const code=String(r[cCode]).trim().replace(/\s+/g,'');
+      if(!/^C\d/i.test(code)) continue;
+      const sk=skuOf(r[cBrand], r[cSku]); if(!sk) continue;
+      const q=parseFloat(r[cQty])||0;
+      const e = ship[code] || (ship[code]={name:String(r[cName]||'').trim(), region:String(r[cReg]||'').trim(), skus:{}});
+      e.skus[sk]=(e.skus[sk]||0)+q;
+    }
+    if(!Object.keys(ship).length) return;
+    const recalc = function(e){
+      e.totalPrev=e.totalShip=e.totalStock=e.totalSellout=e.totalClosing=0;
+      STOCK_SKUS.forEach(function(sku){
+        const x=e.skus[sku]; x.total=x.prev+x.ship; x.closing=x.total-x.sellout;
+        e.totalPrev+=x.prev; e.totalShip+=x.ship; e.totalStock+=x.total; e.totalSellout+=x.sellout; e.totalClosing+=x.closing;
+      });
+    };
+    // 1) Override shipment on every existing (non-manual) distributor: shipped = Shipment sheet, or 0 if none
+    Object.keys(stockData).forEach(function(k){
+      const e=stockData[k]; if(e.manual) return;
+      const sh=(ship[k]||{}).skus||{};
+      STOCK_SKUS.forEach(function(sku){ e.skus[sku].ship = sh[sku]||0; });
+      recalc(e);
+    });
+    // 2) Add distributors that shipped but are not in the Opening Stock sheet (skip cash accounts and Key Account supermarkets, keep (KA.DB) distributors)
+    let added=0;
+    Object.keys(ship).forEach(function(k){
+      if(stockData[k]) return;
+      const sh=ship[k], rl=sh.region.toLowerCase(), nm=sh.name.toUpperCase();
+      if(/CASH/.test(nm)) return;
+      if(rl==='key acct' && !/KA\.?\s*DB/.test(nm)) return;
+      if(!REG[rl]) return;
+      const e={name:sh.name, asm:'', region:sh.region, stockRegion:REG[rl], location:'', code:k, skus:{}, totalPrev:0,totalShip:0,totalStock:0,totalSellout:0,totalClosing:0, status:'New (from Shipment)'};
+      STOCK_SKUS.forEach(function(sku){ e.skus[sku]={prev:0, ship:sh.skus[sku]||0, total:0, sellout:0, closing:0}; });
+      recalc(e); stockData[k]=e; added++;
+    });
+    console.log('[Shipment] '+Object.keys(ship).length+' customers in Shipment sheet; '+added+' distributors added to the Stock Tracker');
+  })();
 
   // Build MTD cases sold per customer code from Sales data (cust_code col)
   // Sales data has: order_date | salesman_code | fulname | cust_code | cust_name | ... | sku_description | sku_quantity
@@ -3630,7 +3716,7 @@ function renderOV(){try{
    +tgtCard('Outlets Visited', _ovActual, _ovTeamTgt, {valCls:'c-b', isCases:true, sub:'Day '+_ovDg+' pace · 220/rep (120 for KA)'})
    +`<div class="kc"><div class="kc-lbl">Active Reps</div><div class="kc-val">${o.att}</div><div class="kc-sub">Checked in (incl. zero-rev)</div></div>`
    +`<div class="kc"><div class="kc-lbl">Productive Reps</div><div class="kc-val c-g">${productiveReps}</div><div class="kc-sub">Reps with revenue > ₦0</div></div>`
-   +`<div class="kc a"><div class="kc-lbl">Customers Sold To</div><div class="kc-val c-a">${fn(o.sold)}</div><div class="kc-sub">Unique MTD</div></div>`
+   +`<div class="kc a"><div class="kc-lbl">Customers Sold To (ECO)</div><div class="kc-val c-a">${fn(o.sold)}</div><div class="kc-sub">Unique outlets purchasing MTD</div></div>`
    +ncCard(ncRows(null), null)
    +`<div class="kc p"><div class="kc-lbl">Drop Size</div><div class="kc-val c-p">${o.sold>0?(o.cases/o.sold).toFixed(1):'-'} cs</div><div class="kc-sub">Avg cases per customer</div></div>`
    +`<div class="kc"><div class="kc-lbl">Overall Conv.</div><div class="kc-val">${fp(o.met>0?o.sold/o.met*100:0)}</div><div class="kc-sub">Sold ÷ Visited</div></div>`
@@ -3725,6 +3811,7 @@ function renderOV(){try{
     return (b.cpct!==null?b.cpct:-1) - (a.cpct!==null?a.cpct:-1);
   });
   const medalIcon=['🥇','🥈','🥉'];
+  document.getElementById('ov-kpis').insertAdjacentHTML('beforeend', kpiCardsHtml(kpiPool()));
   document.getElementById('ov-tbl').innerHTML=tblRows.map(function(d,i){
     const r=d.r, rd=d.rd;
     const pctColor = d.pct===null?'var(--dim)':d.pct>=100?'var(--grn)':d.pct>=75?'var(--amb)':'var(--red)';
@@ -3746,6 +3833,7 @@ function renderOV(){try{
       <td style="font-weight:700">${D.newCust?(function(){const q=ncSummary(ncRows(r));return fn(q.n)+(q.nv?'<div style="font-size:9px;color:var(--amb)">⚠ '+q.nv+' not visited</div>':'');})():'—'}</td>
       <td>${cbadge(rd.conv)}</td>
       <td>${compbadge(rd.compliance||0)}</td>
+      ${kpiCells(kpiPool(r))}
     </tr>`;
   }).join('');
 
@@ -3916,8 +4004,21 @@ function renderGMD(){try{
   asmBadge(document.getElementById('gmd-asm'));
   const o=fOverall();
   const rdMap={}; REGIONS_EXN.forEach(r=>rdMap[r]=fRegion(r));
-  const topR=REGIONS_EXN.reduce((b,r)=>rdMap[r].revenue>rdMap[b].revenue?r:b,REGIONS_EXN[0]);
-  document.getElementById('gmd-hl').textContent=`${topR} leads with ${fm(rdMap[topR].revenue)} MTD`;
+  /* Lead region = best revenue attainment vs its OWN target (not raw revenue, which just favours the biggest region).
+     Under an ASM filter the target is that ASM's non-vacant reps in the region, same as the Overview. */
+  const _TGl=tgtExN();
+  const regTgtLead=function(r){
+    return activeASM
+      ? sumTgtRev(Object.values(D.reps).filter(function(rep){return !rep.isManager && !rep.isVacant && rep.asm===activeASM && rep.region===r;}), _TGl)
+      : (_TGl.regRevTargets && _TGl.regRevTargets[r]) || 0;
+  };
+  const leadRows=REGIONS_EXN.map(function(r){ const t=regTgtLead(r); return {r:r, t:t, rev:rdMap[r].revenue, pct:t>0?rdMap[r].revenue/t*100:null}; })
+    .filter(function(x){return x.pct!==null;});
+  const leadBest=leadRows.reduce(function(b,x){return (!b||x.pct>b.pct)?x:b;}, null);
+  const topR=leadBest?leadBest.r:REGIONS_EXN.reduce((b,r)=>rdMap[r].revenue>rdMap[b].revenue?r:b,REGIONS_EXN[0]);
+  document.getElementById('gmd-hl').textContent=leadBest
+    ? `${topR} leads at ${leadBest.pct.toFixed(0)}% of target · ${fm(leadBest.rev)} of ${fm(leadBest.t)} MTD`
+    : `${topR} leads with ${fm(rdMap[topR].revenue)} MTD (no targets set)`;
   document.getElementById('gmd-sub').textContent=`${o.att} reps active · ${fn(o.sold)} customers served · Conv: ${fp(o.met>0?o.sold/o.met*100:0)}`;
 
   /* ── KPI cards ── */
@@ -4710,6 +4811,7 @@ function renderRgn(regName){
       +'<td>'+fn(r.soldCount)+'</td>'
       +'<td>'+cbadge(r.conv)+'</td>'
       +'<td>'+compbadge(r.compliance||0)+'</td>'
+      +(regName!==EXN?kpiCells([r]):'')
       +(_ncR ? (function(){ var _k1=String(r.code).toUpperCase(), _k2=String((D.codeToLogin||{})[r.code]||'').toUpperCase(); var _kk=_ncBy[_k1]?_k1:_k2; var x=_ncBy[_kk];
                 if(!x) return '<td><span style="color:var(--dim)">0</span></td>';
                 var esc=function(v){return String(v).replace(/[&<>"]/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c];});};
@@ -4747,10 +4849,11 @@ function renderRgn(regName){
     +'<div class="kc a"><div class="kc-lbl">Active Reps</div><div class="kc-val c-a">'+rd.attCount+'<span style="font-size:14px;color:var(--dim)"> checked in</span></div><div class="kc-sub">Incl. zero-revenue</div></div>'
     +'<div class="kc"><div class="kc-lbl">Productive Reps</div><div class="kc-val c-g">'+reps.filter(function(r){return r.revenue>0;}).length+'<span style="font-size:14px;color:var(--dim)"> selling</span></div><div class="kc-sub">Revenue > ₦0</div></div>'
     +tgtCard('Outlets Visited', ovRegActual, ovRegTarget, {valCls:'c-b', isCases:true, sub:'Day '+_wGone+' pace · '+_ovSubLbl})
-    +'<div class="kc"><div class="kc-lbl">Customers Sold To</div><div class="kc-val">'+fn(rd.soldCount)+'</div></div>'
+    +'<div class="kc"><div class="kc-lbl">Customers Sold To (ECO)</div><div class="kc-val">'+fn(rd.soldCount)+'</div><div class="kc-sub">Unique outlets purchasing MTD</div></div>'
     +ncCard(_ncR, regName)
     +'<div class="kc p"><div class="kc-lbl">Drop Size</div><div class="kc-val c-p">'+(rd.soldCount>0?(rd.cases/rd.soldCount).toFixed(1):'-')+' cs</div><div class="kc-sub">Avg cases per customer</div></div>'
     +'<div class="kc p"><div class="kc-lbl">Conversion Rate</div><div class="kc-val c-p">'+fp(rd.conv)+'</div></div>'
+    +(regName!==EXN?kpiCardsHtml(kpiPool(regName)):'')
     +'<div class="kc" style="border-color:'+compColor+'33">'
     +'<div class="kc-lbl">Avg Compliance <span style="font-size:9px;color:var(--dim)">(vs '+COMPLIANCE_TARGET+')</span></div>'
     +'<div class="kc-val" style="color:'+compColor+'">'+fp(rd.compliance||0)+'</div>'
@@ -4775,6 +4878,7 @@ function renderRgn(regName){
     +'<th>#</th><th>Code</th><th>Name</th><th>ASM</th>'
     +'<th>Revenue</th><th>Rev Target</th><th>Achieved%</th><th>Cases</th><th>Cases Target</th><th title="(Cases target − MTD cases) ÷ working days left">Cases/Day Needed</th><th title="Cases/day needed × avg price per case">Rev/Day Needed</th><th>Drop Size</th><th>Outlets Met</th><th>Visit Target</th><th>Visit%</th><th>Customers Sold</th><th>Conversion</th>'
     +'<th>Compliance <span style="font-weight:400;font-size:9px;opacity:.7">/'+COMPLIANCE_TARGET+'</span></th>'
+    +(regName!==EXN?'<th title="Distinct SKUs per order">LPI</th>':'')
     +(D.newCust?'<th>New Cust.</th>':'')
     +'</tr></thead><tbody id="rep-scorecard-tbody-'+key+'">'
     +tblRows
@@ -5249,6 +5353,7 @@ function renderIntel(){
   const skusSorted = Object.entries(I.skus).filter(function(e){return e[0]!=='Unknown';}).sort(function(a,b){return b[1].revenue-a[1].revenue;});
   const totalSkuRev = skusSorted.reduce(function(s,e){return s+e[1].revenue;},0)||1;
 
+  try{renderNDTable();}catch(e){console.error('[ND]',e);}
   /* Update SKU count label */
   var skuCntEl = document.getElementById('intel-sku-cnt');
   if(skuCntEl) skuCntEl.textContent = skusSorted.length+' SKU'+(skusSorted.length!==1?'s':'');
@@ -5724,6 +5829,7 @@ function renderASM(){
       +'<div style="width:50px;height:3px;background:var(--bdr);border-radius:2px;overflow:hidden">'
       +'<div style="width:'+share+'%;height:100%;background:'+rgnColor+';border-radius:2px"></div></div>'
       +'<span style="font-size:10px;color:var(--dim)">'+share+'%</span></div></td>'
+      +kpiCells(a.repList)
       +'</tr>';
   }).join('');
 
@@ -5742,7 +5848,7 @@ function renderASM(){
         +'</div>'
         +'<div style="overflow-x:auto"><table><thead><tr>'
         +'<th>#</th><th>Code</th><th>Name</th><th>Revenue</th><th>Cases</th>'
-        +'<th>Outlets Met</th><th>Visit Target</th><th>Visit%</th><th>Customers Sold</th><th>Drop Size</th><th>Compliance</th><th>Conv.</th>'
+        +'<th>Outlets Met</th><th>Visit Target</th><th>Visit%</th><th>Customers Sold</th><th>Drop Size</th><th>Compliance</th><th>Conv.</th><th title="Distinct SKUs per order">LPI</th>'
         +'</tr></thead><tbody>'
         +repsSorted.map(function(r,i){
           const cc=(r.compliance||0)>=100?'var(--grn)':(r.compliance||0)>=75?'var(--amb)':'var(--red)';
@@ -5772,6 +5878,7 @@ function renderASM(){
             +'<td style="color:var(--amb)">'+(r.soldCount>0?(r.cases/r.soldCount).toFixed(1)+' cs':'—')+'</td>'
             +'<td style="color:'+cc+';font-weight:700">'+((r.compliance||0).toFixed(0))+'%</td>'
             +'<td>'+cbadge(r.conv||0)+'</td>'
+            +kpiCells([r])
             +'</tr>';
         }).join('')
         +'</tbody></table></div></div>';
@@ -5808,6 +5915,73 @@ function filterRepTable(tbodyId, query){
 /* ═══════════════════════════ DB PERFORMANCE ═════════════════════════ */
 let dbRgnFilter = null;
 let dbSearchTerm = '';
+
+/* ═══════════════════════════ SALES KPI HELPERS ═══════════════ */
+function _kNorm(v){ return String(v||'').toLowerCase().replace(/[^a-z0-9]/g,''); }
+function kpiAgg(list){
+  const a={revenue:0,cases:0,orders:0,lines:0,visits:0,outletTgt:0,jpSum:0,jpN:0,reps:0,
+           eco:new Set(), met:new Set(), brandCust:{}, skus:new Set()};
+  list.forEach(function(r){
+    a.revenue+=r.revenue||0; a.cases+=r.cases||0; a.orders+=r.orderCount||0; a.lines+=r.lineCount||0;
+    a.visits+=r.visitCount||0;
+    const tgt=repOutletTarget(r.region,r.code);
+    a.outletTgt+=tgt;
+    a.jpSum+=Math.min((r.visitCount||0)/tgt*100,100); a.jpN++;
+    a.reps++;
+    if(r.custsSold instanceof Set) r.custsSold.forEach(function(c){a.eco.add(c);});
+    if(r.outlets instanceof Set) r.outlets.forEach(function(c){a.met.add(c);});
+    if(r.brandCust) Object.keys(r.brandCust).forEach(function(b){
+      const s=a.brandCust[b]||(a.brandCust[b]=new Set()); r.brandCust[b].forEach(function(c){s.add(c);});
+    });
+    if(r.skuSet) r.skuSet.forEach(function(k){a.skus.add(k);});
+  });
+  a.metSize=Math.max(a.met.size,a.eco.size);
+  a.dropRev=a.orders>0?a.revenue/a.orders:0;
+  a.dropCs =a.orders>0?a.cases/a.orders:0;
+  a.strike =a.visits>0?Math.min(a.orders/a.visits*100,100):null;
+  a.lpi    =a.orders>0?a.lines/a.orders:0;
+  a.coverage=a.outletTgt>0?Math.min(a.met.size/a.outletTgt*100,100):0;
+  a.jp     =a.jpN>0?a.jpSum/a.jpN:0;
+  a.callsPerRep=a.reps>0?a.visits/a.reps:0;
+  return a;
+}
+function kpiNote(v,good,ok){ return v>=good?'var(--grn)':(v>=ok?'var(--amb)':'var(--red)'); }
+function kpiPool(region){
+  return Object.values(D.reps).filter(function(r){
+    return r.region!==EXN && !r.isManager && (!region||r.region===region) && (!activeASM||r.asm===activeASM);
+  });
+}
+function _kp(v){ return v.toFixed(1)+'%'; }
+/* Extra KPI card: LPI */
+function kpiCardsHtml(list){
+  const A=kpiAgg(list);
+  const c=function(cls,l,v,sub){return '<div class="kc '+cls+'"><div class="kc-lbl">'+l+'</div><div class="kc-val">'+v+'</div><div class="kc-sub">'+sub+'</div></div>';};
+  if(!A.orders&&!A.visits) return '';
+  return c('a','LPI',A.lpi.toFixed(2),'Avg distinct SKUs per order');
+}
+/* Extra table cells, appended at the end of a row (header: LPI) */
+function kpiCells(list){
+  const x=kpiAgg(list), d='<td style="color:var(--dim)">—</td>';
+  if(!x.orders&&!x.visits) return d;
+  return '<td>'+(x.orders?x.lpi.toFixed(2):'—')+'</td>';
+}
+/* Numeric Distribution by brand x region (Intelligence tab) */
+function renderNDTable(){
+  const el=document.getElementById('intel-nd-tbl'); if(!el||!D) return;
+  const brands=Object.keys((D.intel&&D.intel.brands)||{}).filter(function(b){return b!=='Unknown';})
+    .sort(function(a,b){return (D.intel.brands[b].revenue||0)-(D.intel.brands[a].revenue||0);});
+  const rg=REGIONS_EXN.filter(function(r){return kpiPool(r).length;});
+  const ag={}; rg.forEach(function(r){ag[r]=kpiAgg(kpiPool(r));});
+  const all=kpiAgg(kpiPool());
+  const cell=function(x,b){
+    const n=x.brandCust[b]?x.brandCust[b].size:0, v=x.metSize>0?n/x.metSize*100:0;
+    return '<td><div style="display:flex;align-items:center;gap:6px"><div style="width:60px;height:6px;background:var(--bdr);border-radius:3px"><div style="width:'+Math.min(v,100)+'%;height:100%;background:var(--grn);border-radius:3px"></div></div><span>'+v.toFixed(1)+'%</span></div></td>';
+  };
+  el.innerHTML='<div class="tb-hd"><span style="color:var(--blu)">▪</span> Numeric Distribution by Brand'
+    +'<span style="font-family:var(--fm);font-size:9px;color:var(--dim);margin-left:8px">% of outlets visited that bought the brand · North excluded</span></div>'
+    +'<div style="overflow-x:auto"><table><thead><tr><th>Brand</th><th>All</th>'+rg.map(function(r){return '<th>'+r+'</th>';}).join('')+'</tr></thead><tbody>'
+    +brands.map(function(b){return '<tr><td><b>'+b+'</b></td>'+cell(all,b)+rg.map(function(r){return cell(ag[r],b);}).join('')+'</tr>';}).join('')+'</tbody></table></div>';
+}
 
 function renderDB(){
   if(!D || !D.dbMap){ 
