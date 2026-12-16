@@ -2295,8 +2295,6 @@ function parseWB(wb){
           (_ord[_ok] || (_ord[_ok] = new Set())).add(skuDesc);
           const _bc = _kr.brandCust || (_kr.brandCust = {});
           (_bc[brand] || (_bc[brand] = new Set())).add(_kc);
-          const _sk = _kr.skuSet || (_kr.skuSet = new Set());
-          _sk.add(skuDesc);
         }
 
         if(!chanByRgn[rgn]) chanByRgn[rgn]={};
@@ -2546,6 +2544,12 @@ function parseWB(wb){
       rep.lineCount  = _ks.reduce(function(a,k){ return a + rep._ord[k].size; }, 0);
       delete rep._ord;
     } else { rep.orderCount = 0; rep.lineCount = 0; }
+    // Published data.json is JSON — Sets become {}, so keep brand reach as plain arrays
+    if(rep.brandCust){
+      Object.keys(rep.brandCust).forEach(function(b){
+        if(rep.brandCust[b] instanceof Set) rep.brandCust[b] = Array.from(rep.brandCust[b]);
+      });
+    }
     // A rep cannot sell to more customers than they visited
     if(rep.outletCount < rep.soldCount) rep.outletCount = rep.soldCount;
     rep.conv = rep.outletCount>0 ? Math.min(rep.soldCount/rep.outletCount*100, 100) : 0;
@@ -5919,30 +5923,20 @@ let dbSearchTerm = '';
 /* ═══════════════════════════ SALES KPI HELPERS ═══════════════ */
 function _kNorm(v){ return String(v||'').toLowerCase().replace(/[^a-z0-9]/g,''); }
 function kpiAgg(list){
-  const a={revenue:0,cases:0,orders:0,lines:0,visits:0,outletTgt:0,jpSum:0,jpN:0,reps:0,
-           eco:new Set(), met:new Set(), brandCust:{}, skus:new Set()};
+  // Works on live parsed data AND on published data.json (Sets become {}), so only
+  // numbers and arrays are used here.
+  const a={orders:0,lines:0,metSize:0,brandSets:{},brandCust:{},hasBrand:false};
   list.forEach(function(r){
-    a.revenue+=r.revenue||0; a.cases+=r.cases||0; a.orders+=r.orderCount||0; a.lines+=r.lineCount||0;
-    a.visits+=r.visitCount||0;
-    const tgt=repOutletTarget(r.region,r.code);
-    a.outletTgt+=tgt;
-    a.jpSum+=Math.min((r.visitCount||0)/tgt*100,100); a.jpN++;
-    a.reps++;
-    if(r.custsSold instanceof Set) r.custsSold.forEach(function(c){a.eco.add(c);});
-    if(r.outlets instanceof Set) r.outlets.forEach(function(c){a.met.add(c);});
+    a.orders+=r.orderCount||0; a.lines+=r.lineCount||0;
+    a.metSize+=Math.max(r.outletCount||0, r.soldCount||0);
     if(r.brandCust) Object.keys(r.brandCust).forEach(function(b){
-      const s=a.brandCust[b]||(a.brandCust[b]=new Set()); r.brandCust[b].forEach(function(c){s.add(c);});
+      const arr=r.brandCust[b]; if(!Array.isArray(arr)) return;
+      a.hasBrand=true;
+      const st=a.brandSets[b]||(a.brandSets[b]=new Set()); arr.forEach(function(c){st.add(c);});
     });
-    if(r.skuSet) r.skuSet.forEach(function(k){a.skus.add(k);});
   });
-  a.metSize=Math.max(a.met.size,a.eco.size);
-  a.dropRev=a.orders>0?a.revenue/a.orders:0;
-  a.dropCs =a.orders>0?a.cases/a.orders:0;
-  a.strike =a.visits>0?Math.min(a.orders/a.visits*100,100):null;
-  a.lpi    =a.orders>0?a.lines/a.orders:0;
-  a.coverage=a.outletTgt>0?Math.min(a.met.size/a.outletTgt*100,100):0;
-  a.jp     =a.jpN>0?a.jpSum/a.jpN:0;
-  a.callsPerRep=a.reps>0?a.visits/a.reps:0;
+  Object.keys(a.brandSets).forEach(function(b){a.brandCust[b]=a.brandSets[b].size;});
+  a.lpi=a.orders>0?a.lines/a.orders:0;
   return a;
 }
 function kpiNote(v,good,ok){ return v>=good?'var(--grn)':(v>=ok?'var(--amb)':'var(--red)'); }
@@ -5953,28 +5947,36 @@ function kpiPool(region){
 }
 function _kp(v){ return v.toFixed(1)+'%'; }
 /* Extra KPI card: LPI */
-function kpiCardsHtml(list){
+function kpiCardsHtml(list){ try{ return _kpiCardsHtml(list); }catch(e){ console.error('[KPI cards]',e); return ''; } }
+function _kpiCardsHtml(list){
   const A=kpiAgg(list);
   const c=function(cls,l,v,sub){return '<div class="kc '+cls+'"><div class="kc-lbl">'+l+'</div><div class="kc-val">'+v+'</div><div class="kc-sub">'+sub+'</div></div>';};
-  if(!A.orders&&!A.visits) return '';
+  if(!A.orders) return '';
   return c('a','LPI',A.lpi.toFixed(2),'Avg distinct SKUs per order');
 }
 /* Extra table cells, appended at the end of a row (header: LPI) */
-function kpiCells(list){
+function kpiCells(list){ try{ return _kpiCells(list); }catch(e){ console.error('[KPI cells]',e); return '<td style="color:var(--dim)">—</td>'; } }
+function _kpiCells(list){
   const x=kpiAgg(list), d='<td style="color:var(--dim)">—</td>';
-  if(!x.orders&&!x.visits) return d;
+  if(!x.orders) return d;
   return '<td>'+(x.orders?x.lpi.toFixed(2):'—')+'</td>';
 }
 /* Numeric Distribution by brand x region (Intelligence tab) */
-function renderNDTable(){
+function renderNDTable(){ try{ _renderNDTable(); }catch(e){ console.error('[ND]',e); } }
+function _renderNDTable(){
   const el=document.getElementById('intel-nd-tbl'); if(!el||!D) return;
   const brands=Object.keys((D.intel&&D.intel.brands)||{}).filter(function(b){return b!=='Unknown';})
     .sort(function(a,b){return (D.intel.brands[b].revenue||0)-(D.intel.brands[a].revenue||0);});
   const rg=REGIONS_EXN.filter(function(r){return kpiPool(r).length;});
   const ag={}; rg.forEach(function(r){ag[r]=kpiAgg(kpiPool(r));});
   const all=kpiAgg(kpiPool());
+  if(!all.hasBrand){
+    el.innerHTML='<div class="tb-hd"><span style="color:var(--blu)">▪</span> Numeric Distribution by Brand</div>'
+      +'<div style="padding:18px 22px;font-family:var(--fm);font-size:11px;color:var(--dim)">Not available for this month yet — re-upload the workbook and publish to add brand distribution.</div>';
+    return;
+  }
   const cell=function(x,b){
-    const n=x.brandCust[b]?x.brandCust[b].size:0, v=x.metSize>0?n/x.metSize*100:0;
+    const n=x.brandCust[b]||0, v=x.metSize>0?Math.min(n/x.metSize*100,100):0;
     return '<td><div style="display:flex;align-items:center;gap:6px"><div style="width:60px;height:6px;background:var(--bdr);border-radius:3px"><div style="width:'+Math.min(v,100)+'%;height:100%;background:var(--grn);border-radius:3px"></div></div><span>'+v.toFixed(1)+'%</span></div></td>';
   };
   el.innerHTML='<div class="tb-hd"><span style="color:var(--blu)">▪</span> Numeric Distribution by Brand'
